@@ -16,7 +16,7 @@ class SunService:
 
     @classmethod
     def update_if_needed(cls, panel_id, data):
-        LOCATION_THRESHOLD = 0.01
+        LOCATION_THRESHOLD = 0.0001
 
         if not data:
             return {"error": "Invalid data"}
@@ -77,8 +77,8 @@ class SunService:
                 'data': {
                     'latitude': obj.latitude,
                     'longitude': obj.longitude,
-                    'sunrise': obj.sunrise,
-                    'sunset': obj.sunset,
+                    'sunrise': obj.sunrise.isoformat(),
+                    'sunset': obj.sunset.isoformat(),
                     'timestamp': obj.timestamp.isoformat(),
                 }
             }

@@ -120,9 +120,9 @@ async function getSolarEvent(selectedPanelID) {
         let message;
         if (now < sunrise) {
             message = `Nascer do sol às ${sunrise.toLocaleTimeString()}`;
-        } else if (now >= sunrise && now < sunset) {
+        } else if (now >= sunrise && now <= sunset) {
             message = `Pôr do sol às ${sunset.toLocaleTimeString()}`;
-        } else {
+        } else if (now.toLocaleDateString() === sunset.toLocaleDateString()) {
             message = `Durante o dia - Nascer: ${sunrise.toLocaleTimeString()}, Pôr: ${sunset.toLocaleTimeString()}`;
         }
 

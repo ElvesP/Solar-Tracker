@@ -202,24 +202,16 @@ def save_panel_position(client, data, user_id, panel_id):
                     )
 
     if control_mode.mode == "manual":
-        decision = DecisionEngine.decide(
-            light.luminosity, 
-            control_mode.azimuth,
-            obj.actual_azimuth,
-            control_mode.elevation,
-            obj.actual_elevation,
+        client.publish(
+            f"solar/{panel_id}/control", 
+            json.dumps({
+                "action": "move_panel",
+                "mode": "manual",
+                "azimuth": float(control_mode.azimuth),
+                "elevation": float(control_mode.elevation)
+            }),
+            qos=0
         )
-        if decision == "standby" or decision == "move_panel":
-            client.publish(
-                f"solar/{panel_id}/control", 
-                json.dumps({
-                    "action": "move_panel",
-                    "mode": "manual",
-                    "azimuth": float(control_mode.azimuth),
-                    "elevation": float(control_mode.elevation)
-                }),
-                qos=0
-            )
 
     channel_layer = get_channel_layer()
     async_to_sync(channel_layer.group_send)(

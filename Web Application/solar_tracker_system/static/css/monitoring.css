@@ -280,15 +280,6 @@ body.dark .axis-field input[type="time"] { color-scheme: dark; }
     outline-offset: 2px;
 }
 
-/* Telemóvel */
-@media (max-width: 640px) {
-    .axis-panel__body { flex-direction: column; align-items: stretch; }
-    .axis-pair { width: 100%; }
-    .axis-field { flex: 1; }
-    .axis-field input { width: 100%; }
-    .axis-actions { margin-left: 0; }
-    .axis-btn { flex: 1; }
-}
 
 /* Smartphones grandes */
 @media (max-width: 768px) {
@@ -333,7 +324,13 @@ body.dark .axis-field input[type="time"] { color-scheme: dark; }
 }
 
 /* Smartphones pequenos */
-@media (max-width: 480px) {
+@media (max-width: 500px) {
+    .axis-panel__body { flex-direction: column; align-items: stretch; }
+    .axis-pair { width: 100%; }
+    .axis-field { flex: 1; }
+    .axis-field input { width: 100%; }
+    .axis-actions { margin-left: 0; }
+    .axis-btn { flex: 1; }
 
     .page-title {
         font-size: 1.3rem;

@@ -12,6 +12,18 @@
 </head>
 
 <body>
+  {% if messages %}
+    {% for message in messages %}
+      {% if message.tags == 'success' %}
+          {% 
+          storage = messages.get_messages(request)
+          for _ in storage:
+              pass  # iterar marca as mensagens como usadas
+          %} 
+        {% endif %}
+    {% endfor %}
+  {% endif %}
+
   <!-- BARRA SUPERIOR -->
   {% include 'components/top_bar.html' %}
 

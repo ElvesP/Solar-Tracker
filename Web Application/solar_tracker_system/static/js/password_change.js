@@ -1,5 +1,6 @@
 function init() {
     const toast = document.getElementById('toast');
+    if (!toast) return;
     toast.classList.remove('hidden');
     function wait(ms) {
         return new Promise((resolve) => {
