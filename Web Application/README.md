@@ -6,7 +6,7 @@ O projecto fornece uma base para registar e consultar informação relevante sob
 
 ## Tecnologias
 
-- Python 3.14
+- Python 3.15
 - Django 6
 - Django REST Framework (API)
 - Django Channels + Daphne (WebSockets / ASGI)
