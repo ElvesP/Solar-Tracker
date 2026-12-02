@@ -13,6 +13,7 @@
 #include <Adafruit_ST7735.h>
 #include <ArduinoJson.h>
 #include <BH1750.h>
+#include <BluetoothSerial.h>
 #include <cstdio>
 #include <cstring>
 #include <ESP32Servo.h>
@@ -71,30 +72,34 @@
 
 
 // WIFI CONFIG
-const char* ssid = "Redmi Note 13";
-const char* password = "18112002";
+String wifiSsid = "Redmi Note 13";
+String wifiPassword = "18112002";
+bool wifiChangePending = false;
+unsigned long wifiChangeStart = 0;
+unsigned long lastWiFiTry = 0;
+const unsigned long WIFI_CHANGE_TIMEOUT = 20000;
 
 // MQTT CONFIG
-const char* mqtt_broker = "10.120.126.27";
+String mqtt_broker = "10.120.126.27";
 const uint16_t mqtt_port = 1883;
-const char* PANEL = "decfe0ec-3d71-4486-9f1a-15873081d0d8";
-const char* USER = "a3e58b4c-844b-43ea-a46c-897dc36414aa";
+String PANEL = "22769822-f7d3-4399-a6f1-5d129ee153c9";
+String USER = "7b01dbf9-6886-4199-ae20-4309458bd80e";
 
 //TOPICS MQTT SUB
 String topicSunservice =
     "solar/" + String(PANEL) + "/sunservice";
 String topicControl =
     "solar/" + String(PANEL) + "/control";
-String topicPong = 
-    "solar/" + String(PANEL) + "/pong";
+//String topicPong = 
+//    "solar/" + String(PANEL) + "/pong";
 
 //TOPICS MQTT PUB
 String topicInfo =
     "solar/" + String(USER) + "/" + String(PANEL) + "/info";
 String topicDashboard =
     "solar/" + String(USER) + "/" + String(PANEL) + "/dashboard";
-String topicPing = 
-    "solar/" + String(USER) + "/" + String(PANEL) + "/ping";
+//String topicPing = 
+//    "solar/" + String(USER) + "/" + String(PANEL) + "/ping";
 
 // MQTT CLIENT
 WiFiClient espClient;
@@ -102,15 +107,22 @@ PubSubClient client(espClient);
 unsigned long lastPublish = 0;
 unsigned long lastUpdate = 0;
 unsigned long lastMQTTCheck = 0;
-unsigned long pingStart = 0;
-unsigned long lastPing = 0;
+unsigned long lastNewDayRequest = 0;
+//unsigned long pingStart = 0;
+//unsigned long lastPing = 0;
+uint32_t currentDate = 0;
 uint32_t lastPublishedDate = 0;
-uint32_t pingId = 0;
+//uint32_t pingId = 0;
 const unsigned long publishInterval = 5000;
 const unsigned long updateInterval = 500;
-const unsigned long PING_INTERVAL = 5000;
-const unsigned long PING_TIMEOUT = 3000;
-bool pingPending = false;
+const unsigned long NEW_DAY_REQUEST_INTERVAL = 30000;
+//const unsigned long PING_INTERVAL = 5000;
+//const unsigned long PING_TIMEOUT = 3000;
+//bool pingPending = false;
+
+// BLUETOOTH
+BluetoothSerial SerialBT;
+String bluetoothBuffer = "";
 
 // NOTIFICATION TYPE
 enum NotificationType {
@@ -141,22 +153,27 @@ Servo servoAzimuth;
 Servo servoElevation;
 
 float azimuth = 90.0;
-float azimuthD = 00.0;
+float azimuthD = 0.0;
 float elevation = 90.0;
-float sensor_azimuth = 999.0;
+float sensor_azimuth = 90.0;
 float sensor_elevation = 0.0;
 float servoAzCommand = 90.0;
+float offsetX = 0.0;
+float offsetY = 0.0;
+float offsetZ = 0.0;
+float ANGLE_OFFSET = 0.0f;
 bool orientationReady = false;
 const float CALIBRATION_TOLERANCE = 1.0;
 unsigned long lastServoMovement = 0;
 const float AZ_SERVO_MIN = 0.0;
 const float AZ_SERVO_MAX = 180.0;
-const float ELTOLERANCE = 3.3;
-const float ELVELOCITY = 6;
-const float EL_MIN_SPEED = 5.0;
-const float EL_SERVO_MIN = 0.0;
+const float ELTOLERANCE = 3.9;
+const float ELVELOCITY = 6.0;
+const float EL_MIN_SPEED = 4.9;
+const float EL_SERVO_MIN = 2.0;
 const float EL_SERVO_MAX = 100.0;
 const float STOP = 90.0;
+const float DECLINATION = -10.5; 
 
 // SENSORS
 float voltage = 0.0;
@@ -172,6 +189,7 @@ float currentZeroVoltage = 2.5;
 HardwareSerial GPSserial(2);
 TinyGPSPlus gps;
 Preferences preferences;
+Preferences configPreferences;
 double latitude =  -25.94255;
 double longitude = 32.540419;
 bool locationAvailable = false;
@@ -207,12 +225,15 @@ enum TimeSource {
 };
 
 TimeSource currentTimeSource = TIME_NONE;
+bool ntpConfigured = false;
 bool timeInitialized = false;
 unsigned long lastGPSTimeUpdate = 0;
 unsigned long lastNTPAttempt = 0;
 unsigned long lastClockDisplay = 0;
 const unsigned long GPS_UPDATE_INTERVAL = 1000;
 const unsigned long NTP_RETRY_INTERVAL = 30000;
+const unsigned long NTP_CHECK_INTERVAL = 2000;
+const unsigned long GPS_RESYNC_INTERVAL = 60000;
 const unsigned long CLOCK_DISPLAY_INTERVAL = 1000;
 
 // I2C DEVICES
@@ -278,19 +299,16 @@ bool initMPU() {
     return false;
   }
 
-  // Sair do modo Sleep
   if (!writeMPURegister(0x6B, 0x00)) {
     return false;
   }
 
   delay(100);
 
-  // Acelerometro: escala de +/- 2 g
   if (!writeMPURegister(0x1C, 0x00)) {
     return false;
   }
 
-  // Giroscopio: escala de +/- 250 graus/s
   if (!writeMPURegister(0x1B, 0x00)) {
     return false;
   }
@@ -323,12 +341,10 @@ bool readMPU() {
   int16_t rawGZ =
     (int16_t)((data[12] << 8) | data[13]);
 
-  // Conversao para g
   ax = rawAX / 16384.0f;
   ay = rawAY / 16384.0f;
   az = rawAZ / 16384.0f;
 
-  // Conversao para graus/s
   gx = rawGX / 131.0f;
   gy = rawGY / 131.0f;
   gz = rawGZ / 131.0f;
@@ -372,15 +388,50 @@ bool initQMC() {
     return false;
   }
 
-  qmc.setRange(QMC5883P_RANGE_8G);
   qmc.setMode(QMC5883P_MODE_NORMAL);
   qmc.setODR(QMC5883P_ODR_50HZ);
+  qmc.setOSR(QMC5883P_OSR_4);
+  qmc.setDSR(QMC5883P_DSR_2);
+  qmc.setRange(QMC5883P_RANGE_2G); 
+  qmc.setSetResetMode(QMC5883P_SETRESET_ON);
 
   return true;
 }
 
 bool readQMC() {
-  return qmc.getGaussField(&mx, &my, &mz);
+  if (qmc.isDataReady() && readMPU()) {
+    float gx, gy, gz;
+
+    // Read magnetic field in Gauss
+    if (qmc.getGaussField(&gx, &gy, &gz)) {
+      float magX = gx - offsetX;
+      float magY = gy - offsetY;
+      float magZ = gz - offsetZ;
+
+      float pitch = asin(-ax);
+      float roll  = asin(ay / cos(pitch));
+
+      // Tilt compensation equations (projecting 3D magnetic vector onto horizontal plane)
+      float Xh = magX * cos(pitch) + magZ * sin(pitch);
+      float Yh = magX * sin(roll) * sin(pitch) + magY * cos(roll) - magZ * sin(roll) * cos(pitch);
+
+      // Calculate Tilt-Compensated Magnetic Azimuth
+      float headingRad = atan2(Yh, Xh);
+      float magneticAzimuth = headingRad * (180.0 / PI);
+      if (magneticAzimuth < 0) magneticAzimuth += 360.0;
+
+      // Apply Magnetic Declination for True North
+      float trueAzimuth = magneticAzimuth + DECLINATION;
+      if (trueAzimuth < 0) trueAzimuth += 360.0;
+      else if (trueAzimuth >= 360.0) trueAzimuth -= 360.0;
+
+      sensor_azimuth = trueAzimuth;
+    }
+
+    return true;
+  } else {
+    return false;
+  }
 }
 
 
@@ -428,13 +479,13 @@ void saveLocation() {
   Serial.println("Localizacao guardada na memoria!");
 }
 
-void updateGPSLocation() {
+void feedGPS() {
   while (GPSserial.available()) {
-
-    char c = GPSserial.read();
-    gps.encode(c);
+    gps.encode(GPSserial.read());
   }
+}
 
+void updateGPSLocation() {
   if (!gps.location.isValid())
     return;
 
@@ -465,90 +516,306 @@ void updateGPSLocation() {
     longitude
   );
 
-  if (distance >= 10.0) {
+  if (distance >= 200.0) {
     saveLocation();
     publishInfo();
   }
 }
 
 
+// BLUETOOTH CONFIG
+void loadConfiguration() {
+  configPreferences.begin("mqtt-config", true);
+
+  mqtt_broker = configPreferences.getString(
+    "broker", mqtt_broker
+  );
+
+  PANEL = configPreferences.getString(
+    "panel", PANEL
+  );
+
+  USER = configPreferences.getString(
+    "user", USER
+  );
+
+  ANGLE_OFFSET = configPreferences.getFloat(
+    "angle", ANGLE_OFFSET
+  );
+
+  wifiSsid = configPreferences.getString(
+    "ssid", wifiSsid
+  );
+
+  wifiPassword = configPreferences.getString(
+    "wpass", wifiPassword
+  );
+
+  configPreferences.end();
+
+  updateMQTTTopics();
+
+  Serial.printf("[CONFIG] Rede WiFi: %s\n", wifiSsid.c_str());
+
+  Serial.println("[CONFIG] Configuracoes carregadas.");
+}
+
+void saveConfiguration() {
+  configPreferences.begin("mqtt-config", false);
+
+  configPreferences.putString("broker", mqtt_broker);
+  configPreferences.putString("panel", PANEL);
+  configPreferences.putString("user", USER);
+  configPreferences.putFloat("angle", ANGLE_OFFSET);
+  configPreferences.putString("ssid", wifiSsid);
+  configPreferences.putString("wpass", wifiPassword);
+
+  configPreferences.end();
+
+  Serial.println("[CONFIG] Configuracoes guardadas.");
+}
+
+void processBluetoothMessage(String payload) {
+  JsonDocument doc;
+
+  DeserializationError error =
+    deserializeJson(doc, payload);
+
+  if (error || !doc.is<JsonObject>()) {
+    SerialBT.println(
+      "{\"status\":\"error\",\"message\":\"JSON invalido\"}"
+    );
+    return;
+  }
+
+  bool hasBroker = doc.containsKey("mqtt_broker");
+  bool hasPanel  = doc.containsKey("panel_id");
+  bool hasUser   = doc.containsKey("user_id");
+  bool hasOffset = doc.containsKey("angle_offset");
+  bool hasSsid   = doc.containsKey("wifi_ssid");
+  bool hasWpass  = doc.containsKey("wifi_password");
+
+  if (!hasBroker && !hasPanel && !hasUser && !hasOffset &&
+      !hasSsid && !hasWpass) {
+    SerialBT.println(
+      "{\"status\":\"error\",\"message\":\"Nenhum parametro recebido\"}"
+    );
+    return;
+  }
+
+  String newBroker = mqtt_broker;
+  String newPanel = PANEL;
+  String newUser = USER;
+  float newOffset = ANGLE_OFFSET;
+  String newSsid = wifiSsid;
+  String newWpass = wifiPassword;
+
+  if (hasBroker) {
+
+    if (!doc["mqtt_broker"].is<const char*>()) {
+      SerialBT.println("{\"status\":\"error\",\"message\":\"IP invalido\"}");
+      return;
+    }
+
+    newBroker = doc["mqtt_broker"].as<String>();
+    newBroker.trim();
+
+    IPAddress ip;
+
+    if (!ip.fromString(newBroker)) {
+      SerialBT.println("{\"status\":\"error\",\"message\":\"IP invalido\"}");
+      return;
+    }
+  }
+
+  if (hasPanel) {
+
+    if (!doc["panel_id"].is<const char*>()) {
+      SerialBT.println("{\"status\":\"error\",\"message\":\"Panel ID invalido\"}");
+      return;
+    }
+
+    newPanel = doc["panel_id"].as<String>();
+    newPanel.trim();
+
+    if (newPanel.length() == 0 || newPanel.length() > 64) {
+      SerialBT.println("{\"status\":\"error\",\"message\":\"Panel ID invalido\"}");
+      return;
+    }
+  }
+
+  if (hasUser) {
+
+    if (!doc["user_id"].is<const char*>()) {
+      SerialBT.println("{\"status\":\"error\",\"message\":\"User ID invalido\"}");
+      return;
+    }
+
+    newUser = doc["user_id"].as<String>();
+    newUser.trim();
+
+    if (newUser.length() == 0 || newUser.length() > 64) {
+      SerialBT.println("{\"status\":\"error\",\"message\":\"User ID invalido\"}");
+      return;
+    }
+  }
+
+  if (hasOffset) {
+
+    if (
+      !doc["angle_offset"].is<float>() &&
+      !doc["angle_offset"].is<int>()
+    ) {
+      SerialBT.println("{\"status\":\"error\",\"message\":\"Offset invalido\"}");
+      return;
+    }
+
+    newOffset = doc["angle_offset"].as<float>();
+
+    if (!isfinite(newOffset) ||
+        newOffset < -90.0f ||
+        newOffset > 90.0f) {
+
+      SerialBT.println("{\"status\":\"error\",\"message\":\"Offset fora dos limites\"}");
+      return;
+    }
+  }
+
+  if (hasSsid) {
+
+    if (!doc["wifi_ssid"].is<const char*>()) {
+      SerialBT.println("{\"status\":\"error\",\"message\":\"SSID invalido\"}");
+      return;
+    }
+
+    newSsid = doc["wifi_ssid"].as<String>();
+    newSsid.trim();
+
+    if (newSsid.length() == 0 || newSsid.length() > 32) {
+      SerialBT.println("{\"status\":\"error\",\"message\":\"SSID invalido (1 a 32 caracteres)\"}");
+      return;
+    }
+
+    if (!hasWpass) {
+      SerialBT.println("{\"status\":\"error\",\"message\":\"wifi_password em falta (use \\\"\\\" para rede aberta)\"}");
+      return;
+    }
+  }
+
+  if (hasWpass) {
+
+    if (!doc["wifi_password"].is<const char*>()) {
+      SerialBT.println("{\"status\":\"error\",\"message\":\"Password WiFi invalida\"}");
+      return;
+    }
+
+    newWpass = doc["wifi_password"].as<String>();
+
+    if (newWpass.length() != 0 &&
+        (newWpass.length() < 8 || newWpass.length() > 63)) {
+      SerialBT.println("{\"status\":\"error\",\"message\":\"Password WiFi invalida (8 a 63 caracteres)\"}");
+      return;
+    }
+  }
+
+  bool wifiChanged =
+    (newSsid != wifiSsid) ||
+    (newWpass != wifiPassword);
+
+  bool mqttChanged =
+    (newBroker != mqtt_broker) ||
+    (newPanel != PANEL) ||
+    (newUser != USER);
+
+  mqtt_broker = newBroker;
+  PANEL = newPanel;
+  USER = newUser;
+  ANGLE_OFFSET = newOffset;
+  wifiSsid = newSsid;
+  wifiPassword = newWpass;
+
+  updateMQTTTopics();
+
+  saveConfiguration();  
+
+  if (mqttChanged) {
+    client.disconnect();
+    client.setServer(
+      mqtt_broker.c_str(),
+      mqtt_port
+    );
+
+    lastMQTTCheck = 0;
+  }
+
+  if (wifiChanged) {
+    Serial.printf("[BLUETOOTH] Nova rede WiFi: %s\n", wifiSsid.c_str());
+
+    client.disconnect();
+    ntpConfigured = false;
+
+    WiFi.disconnect();
+    WiFi.begin(wifiSsid.c_str(), wifiPassword.c_str());
+
+    lastWiFiTry = millis();
+    wifiChangePending = true;
+    wifiChangeStart = millis();
+  }
+
+  Serial.println("[BLUETOOTH] Configuracao actualizada.");
+
+  if (wifiChanged) {
+    SerialBT.println(
+      "{\"status\":\"success\",\"message\":\"Configuracao guardada. A ligar a nova rede WiFi\"}"
+    );
+  } else {
+    SerialBT.println(
+      "{\"status\":\"success\",\"message\":\"Configuracao actualizada\"}"
+    );
+  }
+}
+
+void checkBluetooth() {
+  while (SerialBT.available()) {
+
+    char received = SerialBT.read();
+
+    if (received == '\n') {
+
+      if (bluetoothBuffer.length() > 0) {
+
+        processBluetoothMessage(bluetoothBuffer);
+
+        bluetoothBuffer = "";
+      }
+
+    } else if (received != '\r') {
+
+      if (bluetoothBuffer.length() < 512) {
+        bluetoothBuffer += received;
+      } else {
+        bluetoothBuffer = "";
+        SerialBT.println(
+          "{\"status\":\"error\",\"message\":\"Mensagem demasiado longa\"}"
+        );
+      }
+    }
+  }
+}
+
 
 // ELEVATION CALCULATION
 void calculateElevation() {
-  /*float magnitude = sqrt(
-    ax * ax +
-    ay * ay +
-    az * az
-  );
-
-  if (magnitude < 0.1f) {
-    return;
-  }
-
-  float nx = ax / magnitude;
-  float ny = ay / magnitude;
-  float nz = az / magnitude;
-
-  sensor_elevation = 90 - atan2(
-    nx,
-    sqrt(ny * ny + nz * nz)
-  ) * 180.0f / PI;*/
-
   sensor_elevation = atan2f(-ax, az) * 180.0f / PI + 90.0f;
 }
 
-
-// AZIMUTH CALCULATION
-void calculateAzimuth() {
-  /*float magnitude = sqrt(
-    ax * ax +
-    ay * ay +
-    az * az
-  );
-
-  if (magnitude < 0.1f) {
-    return;
-  }
-
-  float nx = ax / magnitude;
-  float ny = ay / magnitude;
-  float nz = az / magnitude;
-
-  float horizontalX =
-    mx * (1.0f - nx * nx) -
-    my * nx * ny -
-    mz * nx * nz;
-
-  float horizontalY =
-    mx * (1.0f - ny * ny) -
-    my * nx * ny -
-    mz * ny * nz;
-
-  sensor_azimuth = atan2(
-    horizontalY,
-    horizontalX
-  ) * 180.0f / PI;
-
-  if (sensor_azimuth < 0) {
-    sensor_azimuth += 360.0f;
-  }
-
-  if (sensor_azimuth >= 360.0f) {
-    sensor_azimuth -= 360.0f;
-  }*/
-
-  sensor_azimuth = atan2(my, mx) * (180 / PI) - 12.0f;
-
-  if (sensor_azimuth < 0) {
-    sensor_azimuth += 360.0f;
-  }
-}
-
 float convertAzimuth(float solarAzimuth){
-  float azimuthc = 90.0f - solarAzimuth;
+  float azimuthc = (90.0f + ANGLE_OFFSET) - solarAzimuth;
+
   if (azimuthc < 0.0f) {
     azimuthc += 360.0f;
   }
+
   return constrain(azimuthc, 0.0f, 180.0f);
 }
 
@@ -596,12 +863,25 @@ time_t convertToUnixTime(
   return timestamp;
 }
 
-bool synchronizeTimeGPS() {
-  if (!gps.date.isValid() || !gps.time.isValid()) {
-    return false;
-  }
 
-  if (gps.date.age() > 5000 || gps.time.age() > 5000) {
+bool gpsTimeIsReliable() {
+  if (!gps.location.isValid()) return false;         
+  if (!gps.date.isValid() || !gps.time.isValid()) return false;
+  if (gps.date.age() > 5000 || gps.time.age() > 5000) return false;
+
+  int y = gps.date.year();
+  int m = gps.date.month();
+  int d = gps.date.day();
+
+  if (y < 2025 || y > 2099) return false;
+  if (m < 1 || m > 12) return false;
+  if (d < 1 || d > 31) return false;
+
+  return true;
+}
+
+bool synchronizeTimeGPS() {
+  if (!gpsTimeIsReliable()) {
     return false;
   }
 
@@ -629,94 +909,111 @@ bool synchronizeTimeGPS() {
   return true;
 }
 
-bool synchronizeTimeNTP() {
+void synchronizeTimeNTP() {
   if (WiFi.status() != WL_CONNECTED) {
-    return false;
+    return;
   }
 
-  configureTimeZone();
+  if (!ntpConfigured) {
+    configureTimeZone();
+    configTzTime(
+      TIME_ZONE,
+      NTP_SERVER_1,
+      NTP_SERVER_2
+    );
 
-  configTzTime(
-    TIME_ZONE,
-    NTP_SERVER_1,
-    NTP_SERVER_2
-  );
+    ntpConfigured = true;
+    Serial.println("[NTP] Sincronizacao iniciada.");
+  }
 
   struct tm timeInfo;
 
-  if (!getLocalTime(&timeInfo, 10000)) {
-    return false;
+  if (getLocalTime(&timeInfo, 0)) {
+    if (timeInfo.tm_year + 1900 >= 2025) {
+      if (currentTimeSource != TIME_NTP) {
+        Serial.println("[NTP] Hora sincronizada.");
+      }
+      currentTimeSource = TIME_NTP;
+      timeInitialized = true;
+    }
   }
-
-  currentTimeSource = TIME_NTP;
-  timeInitialized = true;
-
-  return true;
 }
 
 void updateSystemTime() {
   unsigned long now = millis();
+  bool gpsOk = gpsTimeIsReliable();
 
-  if (now - lastGPSTimeUpdate >= GPS_UPDATE_INTERVAL) {
-    lastGPSTimeUpdate = now;
+  if (gpsOk &&
+      (lastGPSTimeUpdate == 0 ||
+       now - lastGPSTimeUpdate >= GPS_RESYNC_INTERVAL)) {
 
     if (synchronizeTimeGPS()) {
-        currentTimeSource = TIME_GPS;
+      lastGPSTimeUpdate = now;
     }
   }
 
-  bool gpsTimeAvailable =
-    gps.date.isValid() &&
-    gps.time.isValid() &&
-    gps.date.age() <= 5000 &&
-    gps.time.age() <= 5000;
-
-  if (!gpsTimeAvailable &&
-    WiFi.status() == WL_CONNECTED &&
-      (currentTimeSource != TIME_NTP ||
-        !timeInitialized) &&
-      now - lastNTPAttempt >= NTP_RETRY_INTERVAL) {
+  if (!gpsOk &&
+      WiFi.status() == WL_CONNECTED &&
+      currentTimeSource != TIME_NTP &&
+      (lastNTPAttempt == 0 ||
+       now - lastNTPAttempt >= NTP_CHECK_INTERVAL)) {
 
     lastNTPAttempt = now;
-
-    if (synchronizeTimeNTP()) {
-      currentTimeSource = TIME_NTP;
-    }
+    synchronizeTimeNTP();
   }
 
-  if (!gpsTimeAvailable &&
+  if (!gpsOk &&
       currentTimeSource == TIME_GPS &&
       timeInitialized) {
 
     currentTimeSource = TIME_INTERNAL;
+    lastGPSTimeUpdate = 0;
   }
 
   if (!timeInitialized) {
-      currentTimeSource = TIME_NONE;
+    currentTimeSource = TIME_NONE;
   }
 }
 
 void checkNewDay() {
   struct tm timeinfo;
 
-  if (!getLocalTime(&timeinfo, 0)){
-    return;
-  }
-  if(timeinfo.tm_year + 1900 <2025){
+  if (!getLocalTime(&timeinfo, 0)) {
     return;
   }
 
-  uint32_t currentDate =  
-        (timeinfo.tm_year + 1900) * 10000UL 
-        + (timeinfo.tm_mon + 1) * 100UL 
-        + timeinfo.tm_mday;
+  if (timeinfo.tm_year + 1900 < 2025) {
+    return;
+  }
 
-  bool isNewDay = currentDate == lastPublishedDate;
+  currentDate =
+    (timeinfo.tm_year + 1900) * 10000UL +
+    (timeinfo.tm_mon + 1) * 100UL +
+    timeinfo.tm_mday;
 
-  if (!isNewDay || sunset.length() < 1 || sunrise.length() < 1) {
-    publishInfo();
-    lastPublishedDate = currentDate;
-  } 
+  if (currentDate != lastPublishedDate) {
+
+    unsigned long now = millis();
+
+    if (lastNewDayRequest == 0 ||
+        now - lastNewDayRequest >= NEW_DAY_REQUEST_INTERVAL) {
+
+      Serial.println("[DAY] Diferenca de datas detectada.");
+
+      Serial.printf(
+        "[DAY] Data actual ESP32: %lu\n",
+        (unsigned long)currentDate
+      );
+
+      Serial.printf(
+        "[DAY] Data dos dados Web: %lu\n",
+        (unsigned long)lastPublishedDate
+      );
+
+      publishInfo();
+      lastNewDayRequest = now;
+    }
+  }
 }
 
 
@@ -761,6 +1058,36 @@ String getISOTime(String datetime, int& secondsOfDay){
   }
   
   return datetime.substring(pos + 1, pos + 9);
+}
+
+uint32_t getISODate(String datetime) {
+  if (datetime.length() < 10) {
+    return 0;
+  }
+
+  int year, month, day;
+
+  if (sscanf(
+        datetime.substring(0, 10).c_str(),
+        "%4d-%2d-%2d",
+        &year, &month, &day
+      ) != 3) {
+    return 0;
+  }
+
+  if (datetime[4] != '-' || datetime[7] != '-') {
+    return 0;
+  }
+
+  if (year < 2025 ||
+      month < 1 || month > 12 ||
+      day < 1 || day > 31) {
+    return 0;
+  }
+
+  return year * 10000UL +
+         month * 100UL +
+         day;
 }
 
 
@@ -818,17 +1145,51 @@ void calibrateCurrentSensor() {
 
 
 // WIFI CONNECT
+void notifyWiFiChangeResult() {
+  if (!wifiChangePending) {
+    return;
+  }
+
+  JsonDocument res;
+
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiChangePending = false;
+
+    res["status"] = "success";
+    res["message"] = "WiFi ligado";
+    res["ssid"] = wifiSsid;
+    res["ip"] = WiFi.localIP().toString();
+
+  } else if (millis() - wifiChangeStart >= WIFI_CHANGE_TIMEOUT) {
+    wifiChangePending = false;
+
+    res["status"] = "error";
+    res["message"] = "Falha ao ligar a rede WiFi. Verifique SSID e password";
+    res["ssid"] = wifiSsid;
+
+  } else {
+    return;
+  }
+
+  serializeJson(res, SerialBT);
+  SerialBT.println();
+}
+
 void check_WiFi() {
-  static unsigned long lastTry = 0;
+  notifyWiFiChangeResult();
+
   if(WiFi.status() == WL_CONNECTED) {
     return;
   }
 
-  if (millis() - lastTry >= 10000) {
-    lastTry = millis();
+  unsigned long retryInterval = wifiChangePending ? WIFI_CHANGE_TIMEOUT : 10000;
+
+  if (millis() - lastWiFiTry >= retryInterval) {
+    lastWiFiTry = millis();
+    ntpConfigured = false;
 
     WiFi.disconnect();
-    WiFi.begin(ssid, password);
+    WiFi.begin(wifiSsid.c_str(), wifiPassword.c_str());
   }
 }
 
@@ -855,7 +1216,7 @@ void check_MQTT() {
   if (client.connect(clientID.c_str())) {
     bool subSunservice = client.subscribe(topicSunservice.c_str());
     bool subControl = client.subscribe(topicControl.c_str());
-    bool subPong = client.subscribe(topicPong.c_str());
+    //bool subPong = client.subscribe(topicPong.c_str());
 
     Serial.print("[MQTT] Subscricao sunservice: ");
     Serial.println(subSunservice ? "OK" : "FALHOU");
@@ -863,8 +1224,8 @@ void check_MQTT() {
     Serial.print("[MQTT] Subscricao control: ");
     Serial.println(subControl ? "OK" : "FALHOU");
 
-    Serial.print("[MQTT] Subscricao Pong: ");
-    Serial.println(subPong ? "OK" : "FALHOU");
+    //Serial.print("[MQTT] Subscricao Pong: ");
+    //Serial.println(subPong ? "OK" : "FALHOU");
   } else {
     Serial.print("[MQTT] Falha. Estado do cliente: ");
     Serial.println(client.state());
@@ -899,7 +1260,6 @@ void checkAngles(){
 
   if (mpuValid && qmcValid) {
     calculateElevation();
-    calculateAzimuth();
   } else {
 
     if (!mpuValid) {
@@ -975,7 +1335,6 @@ void updateCalibrationDisplay() {
 
   checkAngles();
 
-  // Actualizar azimute
   tft.fillRect(28, 78, 40, 15, ST77XX_BLACK);
 
   tft.setTextSize(1);
@@ -989,7 +1348,6 @@ void updateCalibrationDisplay() {
     tft.print("---");
   }
 
-  // Actualizar elevacao
   tft.fillRect(90, 78, 50, 15, ST77XX_BLACK);
 
   tft.setCursor(93, 80);
@@ -1001,7 +1359,6 @@ void updateCalibrationDisplay() {
     tft.print("---");
   }
 
-  // Actualizar estado
   tft.fillRect(0, 101, 160, 27, ST77XX_BLACK);
 
   tft.setCursor(5, 108);
@@ -1013,6 +1370,30 @@ void updateCalibrationDisplay() {
     tft.setTextColor(ST77XX_YELLOW);
     tft.print("CALIBRANDO...");
   }
+}
+
+
+// MQTT UPDATE
+void updateMQTTTopics() {
+  // TOPICS MQTT SUB
+  topicSunservice =
+    "solar/" + PANEL + "/sunservice";
+
+  topicControl =
+    "solar/" + PANEL + "/control";
+
+  //topicPong =
+  //  "solar/" + PANEL + "/pong";
+
+  // TOPICS MQTT PUB
+  topicInfo =
+    "solar/" + USER + "/" + PANEL + "/info";
+
+  topicDashboard =
+    "solar/" + USER + "/" + PANEL + "/dashboard";
+
+  //topicPing =
+  //  "solar/" + USER + "/" + PANEL + "/ping";
 }
 
 
@@ -1065,7 +1446,7 @@ void drawGPS() {
 
   tft.fillRect(86, 30, 40, 9, ST77XX_BLUE);
 
-  // MODO
+  // MODE
   tft.setCursor(87, 31);
 
   if (automaticMode) {
@@ -1238,7 +1619,6 @@ void updateNotifications() {
 
       int x = getIconX((NotificationType)i);
 
-      // Apaga apenas o ícone expirado
       tft.fillRect(x, NOTIF_Y, ICON_SIZE, NOTIF_H, ST77XX_BLUE);
 
       notificationVisible[i] = false;
@@ -1453,23 +1833,53 @@ void updateServoElevationMovement() {
 // SUNSERVICE PROCESS
 void processSunservice(String payload) {
   JsonDocument doc;
+
   DeserializationError error =
     deserializeJson(doc, payload);
 
   if (error) {
-    Serial.println("Erro nos dados de Sunservice");
-
+    Serial.println("[SUNSERVICE] Erro ao interpretar JSON.");
     return;
   }
 
-  if (doc["sunrise"].is<const char*>() && doc["sunset"].is<const char*>()){
-    sunset = doc["sunset"].as<String>();
-    sunrise = doc["sunrise"].as<String>();
-    sunsetFormated = getISOTime(sunset, sunsetSeconds);
-    sunriseFormated = getISOTime(sunrise, sunriseSeconds);
-  } else {
-    Serial.println("Erro: sunrise ou sunset ausente/inválido");
+  if (!doc["sunrise"].is<const char*>() ||
+      !doc["sunset"].is<const char*>()) {
+
+    Serial.println("[SUNSERVICE] Sunrise ou sunset ausente.");
+    return;
   }
+
+  String newSunrise = doc["sunrise"].as<String>();
+  String newSunset = doc["sunset"].as<String>();
+
+  uint32_t sunriseDate = getISODate(newSunrise);
+  uint32_t sunsetDate = getISODate(newSunset);
+
+  if (sunriseDate == 0 || sunsetDate == 0) {
+    Serial.println("[SUNSERVICE] Data invalida.");
+    return;
+  }
+
+  if (sunriseDate != sunsetDate) {
+    Serial.println("[SUNSERVICE] Datas de sunrise e sunset diferentes.");
+    return;
+  }
+
+  sunrise = newSunrise;
+  sunset = newSunset;
+
+  sunriseFormated = getISOTime(sunrise, sunriseSeconds);
+  sunsetFormated = getISOTime(sunset, sunsetSeconds);
+
+  lastPublishedDate = sunriseDate;
+  lastNewDayRequest = 0;
+
+  Serial.println("[SUNSERVICE] Dados actualizados.");
+
+  Serial.printf(
+    "[SUNSERVICE] Data recebida da Web: %lu\n",
+    (unsigned long)lastPublishedDate
+  );
 }
 
 
@@ -1501,7 +1911,7 @@ void processControl(String payload) {
 
 
 // PING TEST
-void publishMQTTPing() {
+/*void publishMQTTPing() {
   if (pingPending) return;
   pingId++;
 
@@ -1520,7 +1930,7 @@ void publishMQTTPing() {
   } else {
     Serial.println("Falha ao enviar MQTT Ping");
   }
-}
+}*/
 
 
 // PUBLISH INFODATA
@@ -1589,13 +1999,13 @@ void callback(char* topic, byte* payload, unsigned int length) {
   }
 
   // TOPICS
-  if (topicString == topicPong) {
+  /*if (topicString == topicPong) {
     if (pingPending && message.toInt() == pingId) {
       unsigned long rtt = millis() - pingStart;
       Serial.printf("MQTT RTT: %lu ms\n", rtt);
       pingPending = false;
     }
-  } else if (topicString == topicSunservice) {
+  } else*/ if (topicString == topicSunservice) {
     showNotification(NOTIF_SUNSERVICE);
     processSunservice(message);
   } else if (topicString == topicControl) {
@@ -1611,9 +2021,17 @@ void callback(char* topic, byte* payload, unsigned int length) {
 void setup() {
   // COMPONENTS SETUP
   Serial.begin(115200);
+  loadConfiguration();
+
+  WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid, password);
+  WiFi.begin(wifiSsid.c_str(), wifiPassword.c_str());
   Wire.begin(SDA, SCL);
+  if (SerialBT.begin("SolarTracker-ESP32")) {
+    Serial.println("[BLUETOOTH] Bluetooth iniciado.");
+  } else {
+    Serial.println("[BLUETOOTH] Falha ao iniciar.");
+  }
 
   if (initBH1750()){
     Serial.println("BH1750: OK");
@@ -1639,6 +2057,7 @@ void setup() {
     Serial.println("QMC5883P: FALHA");
   }
 
+  GPSserial.setRxBufferSize(1024);
   GPSserial.begin(9600, SERIAL_8N1, GPS_RX, GPS_TX);
   SPI.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
 
@@ -1661,12 +2080,12 @@ void setup() {
   servoAzimuth.attach(AZIMUTH_PIN, 500, 2500);
   servoElevation.attach(ELEVATION_PIN, 500, 2500);
   servoAzimuth.write(90);
-  servoElevation.write(90);
+  
   servoAzCommand = 90;
   orientationReady = false;
 
   // MQTT SETUP
-  client.setServer(mqtt_broker, mqtt_port);
+  client.setServer(mqtt_broker.c_str(), mqtt_port);
   client.setCallback(callback);
   client.setBufferSize(1024);
   client.setKeepAlive(30);
@@ -1677,52 +2096,36 @@ void setup() {
 
 // LOOP
 void loop() {
+  feedGPS();
+
+  if (millis() - lastUpdate >= updateInterval) {
+    lastUpdate = millis();
+
+    check_WiFi();
+    updateSystemTime();
+    updateClockVariables();
+    updateGPSLocation();
+
+    if (orientationReady) {
+      check_MQTT();
+      readSensors();
+      updateDisplay();
+      updateNotifications();
+    } else {
+      updateCalibrationDisplay();
+    }
+  }
+
+  client.loop();
   checkOrientationCalibration();
 
-  if (!orientationReady) {
-    updateCalibrationDisplay();
-  } else {
-    client.loop();
+  if (orientationReady) {
     updateServoAzimuthMovement();
     updateServoElevationMovement();
 
-    // Update TFT LCD display whithin 1 sec
-    if (millis() - lastUpdate >= updateInterval) {
-      lastUpdate = millis();
-
-      check_WiFi();
-      check_MQTT();
-      readSensors();
-      updateSystemTime();
-      updateGPSLocation();
-      updateClockVariables();
-      updateDisplay();
-      updateNotifications();
-    }
-
     if (client.connected()) {
-      if (pingId < 10) {
-        if (!pingPending &&
-            millis() - lastPing >= PING_INTERVAL) {
-
-          lastPing = millis();
-          publishMQTTPing();
-        }
-
-        if (pingPending &&
-            millis() - pingStart >= PING_TIMEOUT) {
-
-          Serial.println("MQTT Ping timeout!");
-
-          pingPending = false;
-        }
-      } 
-
-      // Publish info or dashboard data whithin 10 sec
-      if (millis() - lastPublish >= publishInterval)
-      {
+      if (millis() - lastPublish >= publishInterval) {
         lastPublish = millis();
-
         checkNewDay();
 
         if (isDaytime()) {
